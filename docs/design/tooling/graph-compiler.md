@@ -1,28 +1,48 @@
 # Graph Compiler
 
-GraphCompiler captures model forward, loss, backward, and their collectives in one FX graph.
-It exposes dependencies between parameter gathers, activation lifetimes, waits, and backward consumers.
-Trainer owns data, token normalization, clipping, optimizer updates, and checkpoints. [Compiler README]
+With fully sharded data parallelism (FSDP), each rank holds a shard of a layer's weights.
+While one transformer layer computes, the next layer can start gathering its weights if
+its inputs are ready and the memory budget allows. The earlier the gather starts, the more
+time it has to finish before the next layer needs the weights.
 
-The source RFC describes the compiler and Trainer at `2bb61d75` and indexes all 21 original diagrams.
-[Source RFC #1785] · [Source revision]
+HyperParallel's `GraphCompiler` traces the forward pass, loss and backward pass together
+in PyTorch FX. The tracer records collectives in the
+model path. Compiler passes insert FSDP communication and can move eligible launches and
+waits around independent computation. The Trainer manages data, token normalization,
+gradient clipping, optimizer updates and checkpoints. [Compiler README] · [Pass order]
+
+> **Design snapshot · December 1, 2026**
+>
+> This page follows [revision `2bb61d75`][Source revision] and the 21 diagrams in
+> [RFC #1785][Source RFC #1785]. The APIs and limitations below apply to that revision.
+> For later changes, see [How the interfaces evolved](#how-the-interfaces-evolved).
 
 ## Entry points and configuration
 
-- **TextTrainer** selects joint capture with `compile.enabled=true` and `compile.use_joint_graph=true`.
-  Model assembly applies TP, EP, and CP plans and retains `_source_shard_info`. The graph path skips eager
-  FSDP and its checkpoint wrappers. BaseTrainer passes `model_inputs`, `labels`, and `current_token_counts`
-  to the graph and uses the shared `postforward` loss. Decoder layer compilation stays in the model builder.
-  [CompileConfig] · [BaseTrainer entry point]
-- **Standalone** callers construct `GraphCompiler` with `PassConfig` and an optional
-  `GraphParallelPlan` for FSDP module fully qualified names (FQNs) or globs and exact PP stage FQN lists.
-  `GraphTrainer` binds its optimizer after sharding and uses local Torch clipping.
-  [GraphCompiler API] · [GraphTrainer API]
+For a supported `TextTrainer` recipe, enable joint capture with both switches.
 
-TextTrainer projects FSDP, recomputation, dynamic shapes, FSDP overlap, and DVM settings.
-It enables FSDP when the dense or expert shard degree exceeds one. Replica-only DP, PP, bucketing,
-attention offload, and general backend modes use standalone configuration. Trainer projects
-`offload_budget_gb` and `offload_prefetch_n_layers` without enabling offload. [Trainer configuration projection]
+```yaml
+compile:
+  enabled: true
+  use_joint_graph: true
+```
+
+Model assembly applies the tensor parallel (TP), expert parallel (EP) and context parallel
+(CP) plans and retains `_source_shard_info`. The joint path skips eager FSDP and activation
+checkpoint wrappers. `BaseTrainer` passes `model_inputs`, `labels` and `current_token_counts`
+to the graph and reuses the `postforward` loss. The model builder handles decoder-layer
+compilation separately. [CompileConfig] · [BaseTrainer entry point]
+
+At this revision, the Trainer enables FSDP when the dense or expert shard degree exceeds
+one. It also passes through recomputation, dynamic input, FSDP scheduling and DVM settings.
+Setting `offload_budget_gb` or `offload_prefetch_n_layers` alone does not enable offload.
+[Trainer configuration projection]
+
+Standalone callers can use `PassConfig` to configure replica-only data parallelism (DP), pipeline
+parallelism (PP), bucketing, attention offload and backend selection. The optional
+`GraphParallelPlan` accepts fully qualified module names (FQNs) or globs for FSDP and
+exact FQN lists for PP stages. The standalone `GraphTrainer` binds its optimizer after
+sharding and clips gradients locally. [GraphCompiler API] · [GraphTrainer API]
 
 ## Joint capture and pass order
 
@@ -33,11 +53,17 @@ Capture records aliases and frozen parameters, retains FakeTensor examples, and 
 wrappers. It uses zeros for unused slots to fix output arity. Matching eager `grad=None` behavior for
 conditional execution, weight decay, and moment creation remains open. [Joint tracer]
 
-Call `compile()` explicitly or capture lazily via `forward_backward()`. After live parameter
-mutation starts, the instance rejects recompilation. Passes rewrite the retained `GraphModule`
-in place. Patched Torch autograd supplies backward and module tags, with structural inference
-as the stock Torch fallback. Recomputation exposes its backward consumers before FSDP inserts
-regathers. PP splits the optimized graph ahead of terminal lowering. [GraphCompiler API] · [Pass order]
+Call `compile()` explicitly or let the first `forward_backward()` capture the graph.
+Once the compiler starts passes that can mutate live parameters, it rejects another
+compile on the same instance. If PyTorch lacks the autograd engine hook, the tracer can
+identify backward nodes from dataflow. To copy a forward node's module stack to a
+backward node, the tracer needs matching sequence numbers (`seq_nr`).
+[GraphCompiler API] · [Backward metadata]
+
+Pass order matters. Recomputation creates new backward uses of parameters. Running this
+pass first lets FSDP place a second gather before those uses. Communication scheduling
+runs before PP splits the graph into stages, while the scheduler can still see the
+joint graph. [Pass order]
 
 ```mermaid
 flowchart TD
@@ -47,22 +73,37 @@ flowchart TD
     Activation --> FSDP["Insert FSDP sharding and collectives when enabled"]
     FSDP --> Comm["Apply enabled bucketing and overlap passes"]
     Comm --> PP["Partition into pipeline stages when enabled"]
-    PP --> Lower["Lower to the configured backend"]
+    PP --> Lower["Choose direct FX execution or compile eligible regions"]
     Lower --> Replay["Execute with live state and return loss and gradients"]
 ```
 
-`compile.dynamic=true` symbolizes user tensor dimensions. `dynamic_arg_dims` takes precedence and
-selects axes by dotted path and dimension index, including negative indices. Capture with sizes greater
-than one on those axes. In dynamic mode, `InputGuards` checks the pytree, metadata, aliases, static
-dimensions, and symbolic constraints. A mismatch raises an error. Recapture is pending. State shapes
-stay static. Even fixed-input capture uses `ShapeEnv` and deferred runtime assertions for routing
-symbols. Dynamic-input PP is rejected. [Joint tracer] · [Input guards] · [Dynamic input design #1156]
+With `compile.dynamic=true`, user tensor dimensions can vary across batches.
+`dynamic_arg_dims` takes precedence. It selects axes by dotted input path and dimension
+index, including negative indices. An empty mapping selects no external dynamic axes.
+Use a size greater than one for each selected axis during capture. Model state shapes
+stay fixed. [Joint tracer] · [Dynamic input selection]
 
-The packed-input adapter aligns documents to the compression ratio and passes compressed-key metadata
-as tensors at capture. The target runtime must provide the fused operators and gradients. PAD masking
-for Indexer KL, router auxiliary loss, and load statistics remains open. [Packed input adapter] · [PAD tracking #1524]
+In dynamic mode, the compiler checks the input pytree, tensor metadata, static dimensions
+and symbolic constraints. It also checks which inputs refer to the same tensor object.
+This identity check does not detect shared storage between distinct views. A failed
+check raises an error. [Input guards]
+
+Even with fixed input shapes, expert routing can produce data-dependent receive lengths.
+The tracer uses `ShapeEnv` and deferred runtime checks for these internal symbols.
+This revision rejects dynamic inputs with PP. [Dynamic input design #1156]
+
+For DeepSeek V4.1, the [text transform] can pad each document before packing. Set the
+runtime adapter's `compress_ratios` to include every nonzero compression ratio the model
+uses. Each document boundary must be divisible by the least common multiple (LCM) of
+the configured nonzero ratios. With ratios 2 and 4, the LCM is 4. The adapter rejects
+a boundary at token 6 before capture even if the packed row contains 8 tokens.
+For aligned batches it passes compressed-key metadata into the graph as tensors. The runtime
+must provide the required operators and gradients. Padding can still affect the Indexer KL
+loss, router auxiliary loss and load statistics. [Packed input adapter] · [PAD tracking #1524]
 
 ## Parallel layouts and gradient reduction
+
+### Parameter sharding and gradient ownership
 
 `FSDP2Manager.parameter_mesh_bindings` supplies module ownership. The graph selects innermost
 owners first and resolves aliases by parameter identity. `FsdpPlan` and `FsdpParamSpec` carry the
@@ -85,8 +126,11 @@ flowchart TD
     AR --> Grad
 ```
 
-**EP and expert data parallelism (EDP).** The graph captures synchronous expert parallelism
-using the shared router, expert ownership, grouped GEMM, and weighted combine. Count exchange
+### Expert parallelism and expert data parallelism
+
+EP routes tokens to the ranks that own the selected experts. Expert data parallelism (EDP)
+determines how ranks share each expert's weights and synchronize gradients. The synchronous EP path
+uses the shared router, expert ownership, grouped GEMM and weighted combine. Count exchange
 determines each rank's receive lengths, which may be symbolic and can be zero. Functional
 all-to-all exposes waits and dependencies to FX. [Variable-length EP collectives] · [EP design #1112]
 
@@ -108,17 +152,23 @@ expert weights, and expert replicas still all-reduce gradients. Expert FSDP requ
 Arbitrary expert shard axes and graph EP overlap remain open. Dynamic splits can still require
 host reads. [Expert mesh] · [Expert topology checks] · [Hybrid parallel evidence #1462]
 
-**TP, sequence parallelism, and context parallelism.** Capture consumes the source-local
-placements from model assembly and traces the wrappers' functional collectives. A TP
-`Shard` keeps its local gradient. A replicated source axis that needs synchronization adds
-a SUM after the FSDP reductions. CP runs in the model and attention adapters. The mesh
-includes CP in the dense FSDP domain and the EDP calculation. CP operator and stream
-coverage depends on the model and backend.
-[Source layout reductions] · [TP and SP design #1110] · [CP design #1113]
+### Tensor, sequence and context parallelism
+
+The tracer records the functional collectives that TP wrappers execute on local tensors.
+When the FSDP pass is enabled, `GraphCompiler` uses the source placements from model
+assembly to identify replicated axes that require gradient synchronization. After the
+data-parallel reductions, `FSDPPass` sums gradients across those axes. For a TP `Shard`,
+each rank keeps its local gradient on that axis.
+[Source layout reductions] · [Replicated gradient SUM] · [TP and SP design #1110]
+
+CP runs in the model and attention adapters. The mesh includes CP in the dense FSDP
+domain and the EDP calculation. The model and backend determine which CP operators
+and streams are available. [CP design #1113]
 
 Source-layout gradients scale by `1 / (DP × CP × loss_replicas)` before SUM reductions.
 `loss_replicas` equals TP with `loss_parallel=false` and one with loss parallelism enabled.
-This is independent of group size. For example, at `TP=CP=1` the expert gradient is
+The denominator follows the logical training layout and can differ from the size of a
+particular communication group. For example, at `TP=CP=1` the expert gradient is
 `SUM_EDP(g) / DP`, even for a singleton EDP group. End-to-end loss parallelism with EP or
 mixed precision remains unverified. The graph rejects external parameter owners. Explicit
 parameter replication, delayed synchronization, and parameter or gradient CPU offload
@@ -188,6 +238,8 @@ in the same graph. The budget counts selected bytes. Peak pinned host bytes are 
 
 ## Communication scheduling and backend lowering
 
+### Bucketing compatible collectives
+
 `PassConfig.fsdp_bucketing` enables module-scoped all-gather (AG) and reduce-scatter (RS)
 bucketing for effective multi-rank `dp_mode=fsdp`. `fsdp_bucket_modules` limits module scope.
 Each `BucketPlan` matches group, phase, dtype, device, and reduction semantics and checks readiness,
@@ -195,21 +247,51 @@ first use, and barriers. Ranks compare plan digests. The pass rebuilds the plan 
 AG unpacks into independent storages for separate release. RS packs destination-rank slices
 and can return views where permitted. [Bucket planning and rank validation]
 
-`fsdp_allgather_prefetch` looks one consumer group ahead by default in each phase.
-`max_in_flight_gb=0.25` caps copies awaiting first use at 256 MiB per phase. Setting it to
-`0` stops early launches and still sinks waits and views. `fsdp_overlap_grad_reduce`
-independently advances RS after gradient and layout preparation. Both switches default on.
-The scheduler preserves per-group collective order, dependencies, and storage lifetimes.
-Legacy `enable_overlap` selects the placeholder `AutoOverlapPass`. General TP, CP, EP, and P2P
-scheduling remains open. [FSDP overlap schedule] · [Prefetch tracking #1248] · [Overlap tracking #1116]
+### Where communication can overlap computation
+
+**Parameter gathers.** With `fsdp_allgather_prefetch` enabled, the default lookahead is
+one consumer group in each phase. The scheduler also considers [attention intervals],
+which can move a gather earlier. The shard must be ready, and the move must respect
+data dependencies, side effects and storage lifetimes.
+
+The default `max_in_flight_gb=0.25` allows 256 MiB per phase for prefetched weights
+awaiting first use. Setting the budget to zero prevents early launches. The scheduler
+can still move waits and views closer to their consumers.
+[Parameter prefetch] · [Prefetch tracking #1248]
+
+**Gradient reductions.** With `fsdp_overlap_grad_reduce` enabled, the scheduler can launch
+a reduce-scatter once its inputs, layout and ordering constraints allow. Earlier layers can continue
+their backward computation while the reduction is in flight. A consumer that needs the
+reduced gradient must wait for completion. [Gradient scheduling] · [Overlap tracking #1116]
 
 ```mermaid
-flowchart LR
-    Shard["Local shard is ready"] --> AG["Prefetch all-gather within budget"]
-    AG --> AGWait["Wait and restore views before first use"]
-    Grad["Gradient and input layout are ready"] --> RS["Launch reduce-scatter early"]
-    RS --> RSWait["Delay wait and views until needed"]
+flowchart TB
+    subgraph Forward["Forward pass"]
+        direction LR
+        A["Next layer's shard ready"] --> B["Launch all-gather"]
+        B --> C["Wait and restore views"]
+        D["Compute current layer"] --> E["Use next layer's weights"]
+        C --> E
+    end
+    subgraph Backward["Backward pass"]
+        direction LR
+        F["Gradient and layout ready"] --> G["Launch reduce-scatter"]
+        G --> H["Wait for reduced shard"]
+        I["Independent backward work"] --> J["Use reduced gradient"]
+        H --> J
+    end
 ```
+
+The arrows show dependencies. Any transfer time left when a consumer needs its input
+remains exposed. Scheduling can change the order of FSDP collectives, so participating
+ranks must use the same graph and scheduling settings.
+
+Both FSDP switches default to true in [CompileConfig]. Recipes can override
+them independently. The legacy `enable_overlap` flag selects the placeholder `AutoOverlapPass`.
+The FSDP scheduler does not provide general TP, CP, EP or pipeline communication scheduling.
+[FSDP overlap schedule]
+
+### Execution backends
 
 Standalone `inductor_mode` selects `off` for FX execution, `regional` for contiguous
 compute regions bounded by collectives, waits and side effects, or `full` to include
@@ -261,27 +343,62 @@ flowchart LR
 
 ## Validation scope
 
-- Four-device Qwen3-0.6B, FSDP2+TP2/SP, with full recomputation reports ten steps
-  using fixed indexed input and six using dynamic online packing. This example has
-  loss parallelism disabled. [Fixed and dynamic examples PR #1735]
-- The eight-device Qwen3-MoE comparisons cover hybrid FSDP, EP, and TP layouts and
-  account for gradient reductions and clipping. [Hybrid parallel evidence #1462]
-- Mixed-precision evidence covers single-device, dense FSDP, FSDP+EP, and FSDP+TP+EP
-  configurations on the source revisions cited in the respective issues.
-  [Mixed-precision design #1560] · [FSDP+TP+EP mixed-precision evidence #1776]
-- The eight-device BF16 FSDP4+TP2/SP+EP2 recipe uses EDP4, 2,304 packed tokens, full
-  recomputation and Muon. The reduced DeepSeek V4.1 example has four layers, 16 routed experts,
-  random weights by default, `CP=PP=1`, and loss parallelism disabled. [Reduced expert-training recipe]
-- FSDP prefetch has focused unit tests and multi-rank comparisons. Its performance criteria are
-  exposed communication, peak memory, and step time. DVM coverage checks `inductor_compiled`,
-  `inductor_backend`, and actual device kernels separately from FX execution.
-  [Prefetch validation PR #1197] · [DVM device test]
+The following results come from the cited experiments. Each comparison applies to its own
+model, input, precision policy and source revision.
 
-A full device-matrix rerun remained pending in the RFC. Training parity compares loss, gradients,
-parameters, and optimizer state by step and rank. Resume includes the next update and data cursor.
-The RFC tracks FX execution, backend lowering, numerical parity, performance, and CI independently.
-[Source RFC #1785] · [Compiler unit tests] · [Ascend compiler system tests]
+| Workload | Configuration | Evidence |
+| --- | --- | --- |
+| Qwen3-0.6B | Four Ascend NPUs, two-way FSDP, TP2 with sequence parallelism, full recomputation, loss parallelism disabled | The authors report ten fixed-shape BF16 steps and six FP32 steps with dynamic online packing. [Qwen3 recipes] · [Fixed and dynamic examples PR #1735] |
+| Qwen3-MoE | Eight Ascend NPUs, combinations of FSDP, EP and TP | The comparisons check gradient reductions, clipping, updated parameters and optimizer state. [Hybrid parallel evidence #1462] |
+| Reduced DeepSeek V4.1 | Eight Ascend NPUs, four layers, 16 routed experts, fixed 128-token inputs, two microbatches per update, AdamW | The authors report identical loss, gradients, parameters and optimizer state across eager and joint FX runs over ten updates. [FSDP+TP+EP mixed-precision evidence #1776] |
 
+The [DeepSeek V4.1 training example][Reduced expert-training recipe] uses a different
+configuration. Its [Muon demo] uses randomly initialized weights, four layers, 16 routed
+experts and 2,304-token rows. It combines BF16, FSDP4, TP2 with sequence parallelism,
+EP2, EDP4 and full recomputation. CP and PP degrees are one. Loss parallelism and both
+FSDP overlap options are disabled. This example provides no measurement of overlap gains.
+
+**Performance.** To measure overlap, compare the same workload with each scheduling option
+enabled and disabled. Report exposed communication time, peak device memory and step time
+after warm-up. The [prefetch tests][Prefetch validation PR #1197] check scheduling and
+correctness. A device trace shows how much communication actually overlaps computation.
+
+**Backend execution.** The [DVM device test] compares numerical results on the NPU, checks
+`inductor_compiled` and `inductor_backend`, and looks for generated `@dvm.kernel` code in the
+Inductor cache. Identifying the kernels that ran and their durations requires a device trace.
+
+**Coverage.** The [source RFC][Source RFC #1785] records a full device-matrix rerun as pending.
+Training comparisons should check loss, gradients, parameters and optimizer state by step
+and rank. Resume checks should also compare the next update and data cursor.
+[Mixed-precision design #1560] · [Compiler unit tests] · [Ascend compiler system tests]
+
+## How the interfaces evolved
+
+The [December 16, 2026 revision][Later revision] includes these changes to the original design.
+
+| Area | Changes in the later revision |
+| --- | --- |
+| Compiler entry points | Standalone callers use [`GraphCompiler` and `PassConfig`][Later API]. The [API cleanup] removed `GraphTrainer` and `GraphParallelPlan`. |
+| Parallelism | The [Trainer pipeline] schedules microbatches for supported fixed-shape PP configurations. [Replica-only DP] can select DDP from the supplied mesh. Graph EP still requires `PP=1`. [EP checks] |
+| Precision and memory | The [mixed-precision policy][Later precision] permits replica groups under the supported FSDP policy. Parameter and gradient casts still require `CP=1` and no PP. [Activation checkpointing][Later checkpointing] supports hybrid recomputation and region-based activation swap. |
+| Backend and recovery | [ACLGraph] can replay eligible NPU regions with PP and Inductor disabled. For supported layouts, [deferred restore] binds the optimizer to the final parameter layouts before loading its state. |
+
+[text transform]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/models/deepseek_v41/adapter/data/text_transform.py#L78-L121
+[attention intervals]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/overlap/overlap_param_gather.py#L152-L194
+[Parameter prefetch]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/overlap/overlap_param_gather.py#L288-L324
+[Gradient scheduling]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/overlap/overlap_grad_comm.py#L206-L220
+[Qwen3 recipes]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/examples/qwen3_graph/README.md#L3-L12
+[Muon demo]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml#L14-L100
+[Later revision]: https://github.com/mindspore-ai/hyper-parallel/commit/1cf468691e80dee6249afee2f3851b59c071d8ac
+[Later API]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/compile/__init__.py#L25-L48
+[API cleanup]: https://github.com/mindspore-ai/hyper-parallel/commit/149a545ca6863bbc502d9362943e4bdc27120264
+[Trainer pipeline]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/trainer/base.py#L1318-L1333
+[Replica-only DP]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/compile/compiler.py#L1298-L1326
+[EP checks]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/compile/compiler.py#L1416-L1430
+[Later precision]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/compile/compiler.py#L401-L416
+[Later checkpointing]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/compile/pass_config.py#L1366-L1388
+[ACLGraph]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/compile/pass_config.py#L715-L736
+[deferred restore]: https://github.com/mindspore-ai/hyper-parallel/blob/1cf468691e80dee6249afee2f3851b59c071d8ac/hyper_parallel/trainer/callbacks/checkpoint_callback.py#L753-L788
 [Source RFC #1785]: https://github.com/mindspore-ai/hyper-parallel/issues/1785
 [Source revision]: https://github.com/mindspore-ai/hyper-parallel/commit/2bb61d755a47be7b08a994e7e0568760f6507743
 [Compiler README]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/README.md
@@ -291,10 +408,12 @@ The RFC tracks FX execution, backend lowering, numerical parity, performance, an
 [GraphTrainer API]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/trainer.py#L45
 [Trainer configuration projection]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/pass_config.py#L738
 [Joint tracer]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/tracer/graph_tracer.py#L527
+[Backward metadata]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/tracer/graph_tracer.py#L277-L363
 [Pass order]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/pipeline.py#L97
-[Input guards]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/tracer/dynamic_shapes.py#L68
+[Dynamic input selection]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/tracer/dynamic_shapes.py#L68-L114
+[Input guards]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/tracer/dynamic_shapes.py#L117-L163
 [Dynamic input design #1156]: https://github.com/mindspore-ai/hyper-parallel/issues/1156
-[Packed input adapter]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/models/deepseek_v41/adapter/data/runtime.py#L67
+[Packed input adapter]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/models/deepseek_v41/adapter/data/runtime.py#L52-L102
 [PAD tracking #1524]: https://github.com/mindspore-ai/hyper-parallel/issues/1524
 [Parameter mesh binding]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/compiler.py#L643
 [FSDP plan]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/parallel/fsdp_pass.py#L85
@@ -304,7 +423,8 @@ The RFC tracks FX execution, backend lowering, numerical parity, performance, an
 [Expert mesh]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/distributed/mesh.py#L363
 [Expert topology checks]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/compiler.py#L750
 [Hybrid parallel evidence #1462]: https://github.com/mindspore-ai/hyper-parallel/issues/1462
-[Source layout reductions]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/compiler.py#L1107
+[Source layout reductions]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/compiler.py#L1087-L1142
+[Replicated gradient SUM]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/parallel/fsdp_pass.py#L1263-L1295
 [TP and SP design #1110]: https://github.com/mindspore-ai/hyper-parallel/issues/1110
 [CP design #1113]: https://github.com/mindspore-ai/hyper-parallel/issues/1113
 [Graph pipeline design #1336]: https://github.com/mindspore-ai/hyper-parallel/issues/1336
@@ -334,5 +454,5 @@ The RFC tracks FX execution, backend lowering, numerical parity, performance, an
 [FSDP+TP+EP mixed-precision evidence #1776]: https://github.com/mindspore-ai/hyper-parallel/issues/1776
 [Reduced expert-training recipe]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/examples/dsv41_graph/README.md
 [Prefetch validation PR #1197]: https://github.com/mindspore-ai/hyper-parallel/pull/1197
-[Compiler unit tests]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/tests/ut/compile
-[Ascend compiler system tests]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/tests/torch/compile
+[Compiler unit tests]: https://github.com/mindspore-ai/hyper-parallel/tree/2bb61d755a47be7b08a994e7e0568760f6507743/tests/ut/compile
+[Ascend compiler system tests]: https://github.com/mindspore-ai/hyper-parallel/tree/2bb61d755a47be7b08a994e7e0568760f6507743/tests/torch/compile
